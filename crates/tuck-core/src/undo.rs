@@ -191,6 +191,95 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// Every file under `root` with its contents, and every empty folder.
+    fn snapshot(root: &std::path::Path) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(root).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let inner = snapshot(&p);
+                if inner.is_empty() { out.push((p, String::new())) } else { out.extend(inner) }
+            } else {
+                let text = fs::read_to_string(&p).unwrap();
+                out.push((p, text));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn undo_merge_only_reverses_what_it_added() {
+        // Answers "merge" for folders, and `file` for files.
+        struct Merge(ops::Resolution);
+        impl ops::Observer for Merge {
+            fn progress(&mut self, _: &ops::Progress) {}
+            fn conflict(&mut self, c: &ops::ConflictInfo) -> (ops::Resolution, bool) {
+                (if c.source_is_dir && c.dest_is_dir { ops::Resolution::Merge } else { self.0 }, false)
+            }
+        }
+        for mode in [Mode::Copy, Mode::Move] {
+            for file in [ops::Resolution::Skip, ops::Resolution::KeepBoth] {
+                let d = tempfile::tempdir().unwrap();
+                let p = d.path().join("files");
+                let trash = Trash::with_home(d.path().join("Trash"));
+                for (f, text) in [
+                    ("src/dir/new.txt", "new"),
+                    ("src/dir/same.txt", "incoming"),
+                    ("src/dir/sub/deep.txt", "deep"),
+                    ("src/dir/sub/same.txt", "incoming deep"),
+                    ("src/dir/fresh/inner/x.txt", "x"),
+                    ("src/plain.txt", "plain"),
+                    ("dst/dir/precious.txt", "precious"),
+                    ("dst/dir/same.txt", "existing"),
+                    ("dst/dir/sub/same.txt", "existing deep"),
+                ] {
+                    fs::create_dir_all(p.join(f).parent().unwrap()).unwrap();
+                    fs::write(p.join(f), text).unwrap();
+                }
+                let before = snapshot(&p);
+
+                let r = ops::transfer(mode, &[p.join("src/dir"), p.join("src/plain.txt")], &p.join("dst"), &mut Merge(file), &ops::Cancel::new());
+                assert!(r.errors.is_empty(), "{:?}", r.errors);
+                assert_eq!(r.done.len(), 2);
+                // A new folder counts once, not once per file inside it.
+                assert!(r.placed.contains(&(p.join("src/dir/fresh"), p.join("dst/dir/fresh"))));
+                assert!(!r.placed.iter().any(|(_, d)| d.starts_with(p.join("dst/dir/fresh/inner"))));
+                let after = snapshot(&p);
+                assert_ne!(before, after);
+
+                let undone = reverse(&Action::Transferred { mode, pairs: r.placed }, &trash).unwrap();
+                assert_eq!(snapshot(&p), before, "undo {mode:?} {file:?}");
+                // Redo brings the merged files back (a redone move can leave
+                // empty source folders behind).
+                reverse(&undone.inverse.unwrap(), &trash).unwrap();
+                let files = |v: Vec<(PathBuf, String)>| v.into_iter().filter(|(p, _)| p.is_file()).collect::<Vec<_>>();
+                assert_eq!(files(snapshot(&p)), files(after), "redo {mode:?} {file:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_merge_leaves_nothing_to_undo() {
+        struct CancelOnFile;
+        impl ops::Observer for CancelOnFile {
+            fn progress(&mut self, _: &ops::Progress) {}
+            fn conflict(&mut self, c: &ops::ConflictInfo) -> (ops::Resolution, bool) {
+                (if c.source_is_dir { ops::Resolution::Merge } else { ops::Resolution::Cancel }, false)
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        for f in ["src/dir/a.txt", "src/dir/b.txt", "dst/dir/b.txt"] {
+            fs::create_dir_all(p.join(f).parent().unwrap()).unwrap();
+            fs::write(p.join(f), f).unwrap();
+        }
+        let before = snapshot(p);
+        let r = ops::transfer(Mode::Move, &[p.join("src/dir")], &p.join("dst"), &mut CancelOnFile, &ops::Cancel::new());
+        assert!(r.cancelled && r.done.is_empty() && r.placed.is_empty());
+        assert_eq!(snapshot(p), before);
+    }
+
     #[test]
     fn undo_each_kind() {
         let d = tempfile::tempdir().unwrap();
@@ -202,13 +291,13 @@ mod tests {
 
         // Move, then undo: back where it was.
         let r = ops::transfer(Mode::Move, &[p.join("src/a.txt")], &p.join("dst"), &mut ops::Fixed(ops::Resolution::Skip), &ops::Cancel::new());
-        let a = Action::Transferred { mode: Mode::Move, pairs: r.done };
+        let a = Action::Transferred { mode: Mode::Move, pairs: r.placed };
         assert_eq!(undo(&a, &trash).unwrap(), vec![p.join("src/a.txt")]);
         assert!(p.join("src/a.txt").exists() && !p.join("dst/a.txt").exists());
 
         // Copy, then undo: the copy goes to the trash, not oblivion.
         let r = ops::transfer(Mode::Copy, &[p.join("src/a.txt")], &p.join("dst"), &mut ops::Fixed(ops::Resolution::Skip), &ops::Cancel::new());
-        undo(&Action::Transferred { mode: Mode::Copy, pairs: r.done }, &trash).unwrap();
+        undo(&Action::Transferred { mode: Mode::Copy, pairs: r.placed }, &trash).unwrap();
         assert!(!p.join("dst/a.txt").exists());
         assert_eq!(trash.list().len(), 1);
 
@@ -237,7 +326,7 @@ mod tests {
         fs::write(p.join("a.txt"), "moved").unwrap();
         let r = ops::transfer(Mode::Move, &[p.join("a.txt")], &p.join("dst"), &mut ops::Fixed(ops::Resolution::Skip), &ops::Cancel::new());
         fs::write(p.join("a.txt"), "newer").unwrap();
-        let back = undo(&Action::Transferred { mode: Mode::Move, pairs: r.done }, &trash).unwrap();
+        let back = undo(&Action::Transferred { mode: Mode::Move, pairs: r.placed }, &trash).unwrap();
         assert_eq!(back, vec![p.join("a (2).txt")]);
         assert_eq!(fs::read(p.join("a.txt")).unwrap(), b"newer");
     }
@@ -264,14 +353,14 @@ mod tests {
         // Move.
         let r = ops::transfer(Mode::Move, &[p.join("a.txt")], &p.join("dst"), &mut ops::Fixed(ops::Resolution::Skip), &ops::Cancel::new());
         cycle(
-            Action::Transferred { mode: Mode::Move, pairs: r.done },
+            Action::Transferred { mode: Mode::Move, pairs: r.placed },
             &|| assert!(p.join("dst/a.txt").exists() && !p.join("a.txt").exists()),
             &|| assert!(p.join("a.txt").exists() && !p.join("dst/a.txt").exists()),
         );
         // Copy.
         let r = ops::transfer(Mode::Copy, &[p.join("dst/a.txt")], p, &mut ops::Fixed(ops::Resolution::Skip), &ops::Cancel::new());
         cycle(
-            Action::Transferred { mode: Mode::Copy, pairs: r.done },
+            Action::Transferred { mode: Mode::Copy, pairs: r.placed },
             &|| assert!(p.join("a.txt").exists()),
             &|| assert!(!p.join("a.txt").exists()),
         );

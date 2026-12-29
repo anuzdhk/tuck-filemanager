@@ -169,6 +169,11 @@ fn display_name(p: &Path) -> String {
 pub struct Report {
     /// (source, destination) for each top-level item that completed.
     pub done: Vec<(PathBuf, PathBuf)>,
+    /// (source, destination) for each item a transfer added: what undo has to
+    /// reverse. Same as `done`, except that a folder merged into an existing
+    /// one is listed as the items put into it, since the folder itself and
+    /// whatever else is in it were there before.
+    pub placed: Vec<(PathBuf, PathBuf)>,
     pub skipped: Vec<PathBuf>,
     pub errors: Vec<OpError>,
     pub cancelled: bool,
@@ -247,6 +252,13 @@ impl Ctx<'_> {
             self.obs.progress(&self.progress);
             self.last_emit = std::time::Instant::now();
         }
+    }
+
+    /// Note that `src` was added as `dst`. Anything noted since `from` is
+    /// inside it, and goes along with it.
+    fn placed(&mut self, from: usize, src: &Path, dst: &Path) {
+        self.report.placed.truncate(from);
+        self.report.placed.push((src.to_path_buf(), dst.to_path_buf()));
     }
 
     fn resolve(&mut self, c: &ConflictInfo) -> Resolution {
@@ -365,10 +377,12 @@ pub fn transfer(
         }
         let dst = dest_dir.join(&name);
         let before = ctx.progress.clone();
+        let placed_before = ctx.report.placed.len();
         match top_level(&mut ctx, &src, &dst, totals) {
             Ok(Some(final_dst)) => ctx.report.done.push((src, final_dst)),
-            Ok(None) => {}
+            Ok(None) => ctx.report.placed.truncate(placed_before),
             Err(e) => {
+                ctx.report.placed.truncate(placed_before);
                 // Keep progress honest after a rolled-back item.
                 ctx.progress.files_done = before.files_done + totals.files;
                 ctx.progress.bytes_done = before.bytes_done + totals.bytes;
@@ -388,6 +402,7 @@ pub fn transfer(
 fn top_level(ctx: &mut Ctx, src: &Path, dst: &Path, totals: Totals) -> Result<Option<PathBuf>, OpError> {
     let smeta = fs::symlink_metadata(src).map_err(|e| OpError::io(&e, src, "read"))?;
     let mut dst = dst.to_path_buf();
+    let placed_before = ctx.report.placed.len();
     let mut merge = false;
     let mut replace = false;
 
@@ -442,6 +457,7 @@ fn top_level(ctx: &mut Ctx, src: &Path, dst: &Path, totals: Totals) -> Result<Op
                 ctx.progress.bytes_done += totals.bytes;
                 ctx.progress.current = display_name(src);
                 ctx.emit(false);
+                ctx.placed(placed_before, src, &dst);
                 return Ok(Some(dst));
             }
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {} // fall through to copy
@@ -452,6 +468,7 @@ fn top_level(ctx: &mut Ctx, src: &Path, dst: &Path, totals: Totals) -> Result<Op
 
     // Copy (or cross-device move): stage, then commit.
     let mut created: Vec<PathBuf> = Vec::new();
+    let skipped_before = ctx.report.skipped.len();
     let result = if merge {
         copy_dir_contents(ctx, src, &dst, &mut created)
     } else if replace {
@@ -482,12 +499,16 @@ fn top_level(ctx: &mut Ctx, src: &Path, dst: &Path, totals: Totals) -> Result<Op
     }
 
     if ctx.mode == Mode::Move {
-        // The copy is complete; only now remove the source.
-        if let Err(e) = remove_any(src) {
+        // The copy is complete; only now remove the source. Items skipped
+        // during a merge were never copied, so they stay where they are.
+        if let Err(e) = remove_except(src, &ctx.report.skipped[skipped_before..]) {
             let mut err = OpError::io(&e, src, "remove the original of");
             err.message = format!("“{}” was copied, but the original couldn't be removed.", display_name(src));
             return Err(err);
         }
+    }
+    if !merge {
+        ctx.placed(placed_before, src, &dst);
     }
     Ok(Some(dst))
 }
@@ -563,7 +584,9 @@ fn copy_entry(ctx: &mut Ctx, src: &Path, dst: &Path, created: &mut Vec<PathBuf>)
 
 fn copy_dir_contents(ctx: &mut Ctx, src: &Path, dst: &Path, created: &mut Vec<PathBuf>) -> Result<(), OpError> {
     let rd = fs::read_dir(src).map_err(|e| OpError::io(&e, src, "open"))?;
-    let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    // An unreadable entry is an error, not something to leave out: a move
+    // deletes the source afterwards.
+    let mut entries = rd.map(|e| e.map(|e| e.path())).collect::<io::Result<Vec<_>>>().map_err(|e| OpError::io(&e, src, "read"))?;
     entries.sort();
     for child in entries {
         if ctx.cancel.is_cancelled() {
@@ -571,6 +594,7 @@ fn copy_dir_contents(ctx: &mut Ctx, src: &Path, dst: &Path, created: &mut Vec<Pa
         }
         let name = child.file_name().expect("dir entries have names").to_owned();
         let target = dst.join(&name);
+        let placed_before = ctx.report.placed.len();
         if let Ok(dmeta) = fs::symlink_metadata(&target) {
             // Only reachable when merging into an existing folder.
             let smeta = fs::symlink_metadata(&child).map_err(|e| OpError::io(&e, &child, "read"))?;
@@ -595,6 +619,7 @@ fn copy_dir_contents(ctx: &mut Ctx, src: &Path, dst: &Path, created: &mut Vec<Pa
                 Resolution::KeepBoth => {
                     let t = names::unique_path(dst, &name.to_string_lossy());
                     copy_entry(ctx, &child, &t, created)?;
+                    ctx.placed(placed_before, &child, &t);
                 }
                 Resolution::Merge | Resolution::Replace if c.source_is_dir && c.dest_is_dir => {
                     copy_dir_contents(ctx, &child, &target, created)?;
@@ -605,11 +630,13 @@ fn copy_dir_contents(ctx: &mut Ctx, src: &Path, dst: &Path, created: &mut Vec<Pa
                     if !ctx.cancel.is_cancelled() {
                         commit_replace(&staged, &target)?;
                         created.retain(|p| p != &staged);
+                        ctx.placed(placed_before, &child, &target);
                     }
                 }
             }
         } else {
             copy_entry(ctx, &child, &target, created)?;
+            ctx.placed(placed_before, &child, &target);
         }
     }
     Ok(())
@@ -689,6 +716,20 @@ fn remove_any(p: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Remove `p` but leave the items in `keep`, and the folders holding them.
+fn remove_except(p: &Path, keep: &[PathBuf]) -> io::Result<()> {
+    if keep.iter().any(|k| k == p) {
+        return Ok(());
+    }
+    if !keep.iter().any(|k| k.starts_with(p)) {
+        return remove_any(p);
+    }
+    for e in fs::read_dir(p)? {
+        remove_except(&e?.path(), keep)?;
+    }
+    Ok(())
 }
 
 fn make_tree_writable(p: &Path) {
@@ -1122,6 +1163,40 @@ mod tests {
         assert_eq!(fs::read(d.path().join("dir/b (2).txt")).unwrap(), b"bravo!");
         assert_eq!(fs::read(d.path().join("dir/mine.txt")).unwrap(), b"mine");
         assert!(d.path().join("dir/sub/c.bin").exists());
+    }
+
+    #[test]
+    fn merge_move_keeps_skipped_items() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src/dir"), d.path().join("dst"));
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(dst.join("dir/sub")).unwrap();
+        for (p, text) in [("same.txt", "mine"), ("new.txt", "new"), ("sub/same.txt", "mine too"), ("sub/new.txt", "new too")] {
+            fs::write(src.join(p), text).unwrap();
+        }
+        fs::write(dst.join("dir/same.txt"), "theirs").unwrap();
+        fs::write(dst.join("dir/sub/same.txt"), "theirs").unwrap();
+
+        // Merge both folders, but skip the files that clash.
+        let mut rec = Recorder::new(vec![(Resolution::Merge, true), (Resolution::Skip, true)]);
+        let r = transfer(Mode::Move, std::slice::from_ref(&src), &dst, &mut rec, &Cancel::new());
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.skipped.len(), 2);
+
+        // Skipped files stay where they were, with their contents…
+        assert_eq!(fs::read_to_string(src.join("same.txt")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(src.join("sub/same.txt")).unwrap(), "mine too");
+        assert_eq!(fs::read_to_string(dst.join("dir/same.txt")).unwrap(), "theirs");
+        // …and the rest has moved.
+        assert!(!src.join("new.txt").exists() && !src.join("sub/new.txt").exists());
+        assert_eq!(fs::read_to_string(dst.join("dir/new.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(dst.join("dir/sub/new.txt")).unwrap(), "new too");
+
+        // With nothing skipped, the source folder goes away as before.
+        let mut rec = Recorder::new(vec![(Resolution::Merge, true), (Resolution::Replace, true)]);
+        let r = transfer(Mode::Move, std::slice::from_ref(&src), &dst, &mut rec, &Cancel::new());
+        assert!(r.errors.is_empty() && !src.exists());
+        assert_eq!(fs::read_to_string(dst.join("dir/same.txt")).unwrap(), "mine");
     }
 
     #[test]

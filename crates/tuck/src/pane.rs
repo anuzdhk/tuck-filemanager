@@ -498,9 +498,11 @@ impl Pane {
         self.apply_settings(v, false);
 
         self.0.pending_select.borrow_mut().clear();
+        // Before the store is swapped: an empty store that isn't loading shows
+        // the "Folder Is Empty" page, and the hidden view can't take focus.
+        self.0.loading.set(true);
         // A fresh store: emptying a 100k-item one costs as much as filling it.
         self.replace_store(gio::ListStore::new::<FileItem>());
-        self.0.loading.set(true);
         self.0.title.set_label(&self.title());
         self.update_subtitle();
         self.show_view();
@@ -655,7 +657,26 @@ impl Pane {
         self.0.status.set_icon_name(Some("tuck-warning-symbolic"));
         self.0.status.set_title(&title);
         self.0.status.set_description(Some(&hint));
-        self.0.stack.set_visible_child_name("status");
+        self.show_page("status");
+    }
+
+    /// Switch between the file view and the status page. Hiding the focused
+    /// one would leave the focus outside the pane, where file shortcuts
+    /// (Ctrl+V …) don't work, so the focus moves along.
+    fn show_page(&self, name: &str) {
+        if self.0.stack.visible_child_name().as_deref() == Some(name) {
+            return;
+        }
+        let focused = self.has_focus_in_files();
+        self.0.stack.set_visible_child_name(name);
+        if focused {
+            self.focus_view();
+        }
+    }
+
+    /// Is the focus in the file area (not the filter bar or heading)?
+    fn has_focus_in_files(&self) -> bool {
+        self.0.root.root().and_then(|r| r.focus()).is_some_and(|f| f.is_ancestor(&self.0.stack))
     }
 
     fn show_view(&self) {
@@ -684,9 +705,9 @@ impl Pane {
                 self.0.status.set_title("Folder Is Empty");
                 self.0.status.set_description(None);
             }
-            self.0.stack.set_visible_child_name("status");
+            self.show_page("status");
         } else {
-            self.0.stack.set_visible_child_name(self.settings().mode.id());
+            self.show_page(self.settings().mode.id());
         }
     }
 
@@ -788,9 +809,9 @@ impl Pane {
             self.0.status.set_icon_name(Some("tuck-search-symbolic"));
             self.0.status.set_title("No Results");
             self.0.status.set_description(Some("Try fewer words, check the spelling, or search everywhere instead of this folder."));
-            self.0.stack.set_visible_child_name("status");
+            self.show_page("status");
         } else {
-            self.0.stack.set_visible_child_name(self.settings().mode.id());
+            self.show_page(self.settings().mode.id());
         }
     }
 
@@ -969,6 +990,10 @@ impl Pane {
     }
 
     pub fn focus_view(&self) {
+        if self.0.stack.visible_child_name().as_deref() == Some("status") {
+            self.0.status.grab_focus();
+            return;
+        }
         let _ = match self.settings().mode {
             ViewMode::Icons => self.0.icons.grab_focus(),
             ViewMode::Compact => self.0.compact.grab_focus(),
@@ -1073,10 +1098,12 @@ impl Pane {
         });
 
         // Keyboard: type-ahead, Backspace, Ctrl+scroll zoom, middle click.
+        // The status page too: pasting into an empty folder must work.
         for view in [
             self.0.icons.clone().upcast::<gtk::Widget>(),
             self.0.compact.clone().upcast(),
             self.0.details.clone().upcast(),
+            self.0.status.clone().upcast(),
         ] {
             let keys = gtk::EventControllerKey::new();
             // Capture phase: the focused list item has its own key bindings
@@ -1179,6 +1206,11 @@ impl Pane {
                         }
                     return;
                 }
+                // A click on empty space brings the keyboard back to the
+                // files (GTK only does that for clicks on an item).
+                if g.current_button() == 1 && !p.has_focus_in_files() && p.is_blank_space(g) {
+                    p.focus_view();
+                }
                 if g.current_button() == 2 {
                     // Middle click opens folders in a new tab.
                     if let Some(item) = p.item_under_pointer(g)
@@ -1226,6 +1258,13 @@ impl Pane {
             self.current_sel().unselect_all();
         }
         self.emit(PaneEvent::Settings);
+    }
+
+    /// Is the pointer over the file area, but not over an item?
+    fn is_blank_space(&self, g: &gtk::GestureClick) -> bool {
+        let Some((x, y)) = g.point(None) else { return false };
+        self.item_under_pointer(g).is_none()
+            && self.0.root.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|w| w.is_ancestor(&self.0.stack))
     }
 
     fn item_under_pointer(&self, g: &gtk::GestureClick) -> Option<FileItem> {

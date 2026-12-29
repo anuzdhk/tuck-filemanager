@@ -4,9 +4,10 @@
 //! undo. Heavy work runs as background jobs; results are reported in plain
 //! language and recorded in the undo history.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -347,12 +348,17 @@ impl Window {
             if paths.is_empty() {
                 return;
             }
+            if cut && paths.iter().all(|p| p.parent() == Some(dest.as_path())) {
+                // Nothing to move. Keep the items cut, to paste elsewhere.
+                w.toast("The cut items are already in this folder. Open another folder to paste them.");
+                return;
+            }
             let mode = if cut { Mode::Move } else { Mode::Copy };
-            let cb2 = cb.clone();
+            let watch = ClipboardWatch::new(&cb);
             w.start_transfer(mode, paths, dest, move || {
-                if cut {
+                if cut && !watch.changed() {
                     // Cut items have moved; don't paste them twice.
-                    cb2.set_content(None::<&gdk::ContentProvider>).ok();
+                    watch.cb.set_content(None::<&gdk::ContentProvider>).ok();
                 }
             });
         });
@@ -376,8 +382,9 @@ impl Window {
                 ops::journal::remove(&ops::journal::file(), &jd);
                 let Some(w) = Window::from_weak(&weak) else { return };
                 let created: Vec<PathBuf> = report.done.iter().map(|(_, d)| d.clone()).collect();
+                let can_undo = !report.placed.is_empty();
                 if !report.done.is_empty() {
-                    record(Action::Transferred { mode, pairs: report.done });
+                    record(Action::Transferred { mode, pairs: report.placed });
                     w.select_results(&created);
                 }
                 if report.errors.is_empty() && !report.cancelled {
@@ -387,7 +394,10 @@ impl Window {
                 if report.cancelled {
                     w.toast(&format!("{verb} was cancelled. {} finished; nothing was left half-done.", count(created.len())));
                 } else if !created.is_empty() && report.errors.is_empty() {
-                    w.toast_undo(&format!("{what} {} to “{}”", count(created.len()), name_of(&dest)));
+                    let text = format!("{what} {} to “{}”", count(created.len()), name_of(&dest));
+                    // A merge that added nothing has nothing to undo; the
+                    // button would undo whatever came before it.
+                    if can_undo { w.toast_undo(&text) } else { w.toast(&text) }
                 }
                 let title = if mode == Mode::Copy { "Some Items Couldn't Be Copied" } else { "Some Items Couldn't Be Moved" };
                 crate::dialogs::show_errors(&w.parent_widget(), title, &report.errors);
@@ -931,6 +941,35 @@ impl Window {
                 }
             },
         );
+    }
+}
+
+/// Notices when something new is copied, here or in another app, while a
+/// paste is still running.
+struct ClipboardWatch {
+    cb: gdk::Clipboard,
+    changed: Rc<Cell<bool>>,
+    handler: Option<glib::SignalHandlerId>,
+}
+
+impl ClipboardWatch {
+    fn new(cb: &gdk::Clipboard) -> Self {
+        let changed = Rc::new(Cell::new(false));
+        let c = changed.clone();
+        let handler = cb.connect_changed(move |_| c.set(true));
+        ClipboardWatch { cb: cb.clone(), changed, handler: Some(handler) }
+    }
+
+    fn changed(&self) -> bool {
+        self.changed.get()
+    }
+}
+
+impl Drop for ClipboardWatch {
+    fn drop(&mut self) {
+        if let Some(h) = self.handler.take() {
+            self.cb.disconnect(h);
+        }
     }
 }
 

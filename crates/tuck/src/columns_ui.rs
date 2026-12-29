@@ -339,6 +339,10 @@ impl Columns {
         }
         let pos = if sel.selection().is_empty() { 0 } else { sel.selection().minimum() };
         view.scroll_to(pos, gtk::ListScrollFlags::FOCUS, None);
+        // A list that was only just shown has no rows to focus yet.
+        if view.focus_child().is_none() {
+            view.grab_focus();
+        }
     }
 
     pub fn focus(&self) {
