@@ -78,6 +78,7 @@ impl TerminalPanel {
             true
         });
         self.0.term.add_controller(drop);
+        self.setup_clipboard();
         let weak = Rc::downgrade(&self.0);
         self.0.term.connect_child_exited(move |_, _| {
             if let Some(i) = weak.upgrade() {
@@ -103,6 +104,56 @@ impl TerminalPanel {
                     p.shell_moved(path);
                 }
         });
+    }
+
+    /// Copy and paste: Ctrl+Shift+C / Ctrl+Shift+V as in other terminals
+    /// (Ctrl+C and Ctrl+V belong to the shell), and a right-click menu. The
+    /// terminal widget has neither by itself.
+    fn setup_clipboard(&self) {
+        let term = &self.0.term;
+        let copy = gio::SimpleAction::new("copy", None);
+        copy.set_enabled(false);
+        let t = term.downgrade();
+        copy.connect_activate(move |_, _| {
+            if let Some(t) = t.upgrade() {
+                t.copy_clipboard_format(vte4::Format::Text);
+            }
+        });
+        let c = copy.clone();
+        term.connect_selection_changed(move |t| c.set_enabled(t.has_selection()));
+        let paste = gio::SimpleAction::new("paste", None);
+        let t = term.downgrade();
+        paste.connect_activate(move |_, _| {
+            if let Some(t) = t.upgrade() {
+                t.paste_clipboard();
+                t.grab_focus();
+            }
+        });
+        let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&copy);
+        actions.add_action(&paste);
+        term.insert_action_group("term", Some(&actions));
+
+        let menu = gio::Menu::new();
+        menu.append(Some("_Copy"), Some("term.copy"));
+        menu.append(Some("_Paste"), Some("term.paste"));
+        term.set_context_menu_model(Some(&menu));
+
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let mods = state & gtk::accelerator_get_default_mod_mask();
+            if mods != gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK {
+                return glib::Propagation::Proceed;
+            }
+            match key.to_lower() {
+                gdk::Key::c => copy.activate(None),
+                gdk::Key::v => paste.activate(None),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        term.add_controller(keys);
     }
 
     fn shell_moved(&self, path: PathBuf) {

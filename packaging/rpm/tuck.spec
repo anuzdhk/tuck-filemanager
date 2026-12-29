@@ -2,7 +2,7 @@
 # Fedora and openSUSE. Builds offline from the source tarball plus a
 # vendored-crates tarball; packaging/rpm/make-sources.sh creates both.
 Name:           tuck
-Version:        0.1.5
+Version:        0.1.6
 Release:        1%{?dist}
 Summary:        Fast, friendly file manager
 # Tuck is GPL-3.0-or-later; bundled icons are MIT (Tabler) and Apache-2.0
@@ -72,6 +72,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.anuzdhk.Tuc
 %{_datadir}/icons/hicolor/*/apps/io.github.anuzdhk.Tuck.*
 
 %changelog
+* Tue Dec 29 2026 anuzdhk <95576641+anuzdhk@users.noreply.github.com> - 0.1.6-1
+- Fixes pasting files after opening a folder, adds copy and paste to the terminal, and makes folder merges and Undo safe
+
 * Sun Nov 08 2026 anuzdhk <95576641+anuzdhk@users.noreply.github.com> - 0.1.5-1
 - Pick files with Tuck in other apps, Audio Converter addon, update notifications, drag-and-drop fixes
 

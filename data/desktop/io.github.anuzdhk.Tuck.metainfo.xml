@@ -55,6 +55,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.6" date="2026-12-29">
+      <description>
+        <p>Fixes pasting files after opening a folder, adds copy and paste to the terminal, and makes folder merges and Undo safe</p>
+      </description>
+    </release>
     <release version="0.1.5" date="2026-11-08">
       <description>
         <p>Pick files with Tuck in other apps, Audio Converter addon, update notifications, drag-and-drop fixes</p>

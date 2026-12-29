@@ -69,7 +69,7 @@ Grab the file for your system from the [latest release](https://github.com/anuzd
 
 **Browse your way**
 - Icons, compact, details and **column** views (macOS-style columns that build up as you go deeper, Ctrl+4), tabs, and split view (F3)
-- A folder tree (F7), a built-in terminal that follows you (F4; drop files on it to type their paths), and an Information panel (F11)
+- A folder tree (F7), a built-in terminal that follows you (F4; drop or paste files on it to type their paths), and an Information panel (F11)
 - Live updates, type-ahead, a filter bar, selection mode, per-folder view settings, and session restore
 
 **Find things fast**
@@ -88,6 +88,7 @@ Grab the file for your system from the [latest release](https://github.com/anuzd
 **Organise**
 - Tags, star ratings and comments, shared with Dolphin; find everything with a tag from the sidebar
 - Git status dots on changed files
+- Merge folders with the same name, choosing what happens to each clashing file
 - Undo and redo for every file operation; nothing is ever deleted by an undo
 - Bookmarks, network shares (SFTP, SMB, FTP, WebDAV), mounting and ejecting drives
 - **Cleaner**: free space by clearing caches that are safe to delete (previews, browser and package caches); it never touches your files, and skips a browser's cache while it's open
@@ -139,6 +140,8 @@ Grab the file for your system from the [latest release](https://github.com/anuzd
 | Split view | <kbd>F3</kbd> |
 | Terminal / folder tree / information panel | <kbd>F4</kbd> / <kbd>F7</kbd> / <kbd>F11</kbd> |
 | Go to a location | <kbd>Ctrl</kbd>+<kbd>L</kbd> |
+| Copy / cut / paste | <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>Ctrl</kbd>+<kbd>X</kbd> / <kbd>Ctrl</kbd>+<kbd>V</kbd> |
+| Copy / paste in the terminal | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>, or right-click |
 | Rename | <kbd>F2</kbd> |
 | Move to Trash / delete permanently | <kbd>Delete</kbd> / <kbd>Shift</kbd>+<kbd>Delete</kbd> |
 | Undo / redo | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> |
@@ -147,7 +150,7 @@ Grab the file for your system from the [latest release](https://github.com/anuzd
 | Preferences | <kbd>Ctrl</kbd>+<kbd>,</kbd> |
 | All shortcuts | <kbd>Ctrl</kbd>+<kbd>?</kbd> |
 
-Change any of them in **Preferences › Keyboard**.
+Change them in **Preferences › Keyboard** (except the terminal's copy and paste).
 
 ---
 
